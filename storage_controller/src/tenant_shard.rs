@@ -148,6 +148,10 @@ pub(crate) struct TenantShard {
     /// of state that we publish externally in an eventually consistent way.
     pub(crate) pending_compute_notification: bool,
 
+    /// Monotonically incremented whenever a new pending compute notification is recorded
+    /// asynchronously, so stale reconcile results cannot clear a newer obligation.
+    pub(crate) pending_compute_notification_epoch: u64,
+
     /// To do a graceful migration, set this field to the destination pageserver, and optimization
     /// functions will consider this node the best location and react appropriately.
     preferred_node: Option<NodeId>,
@@ -567,6 +571,8 @@ pub(crate) struct ReconcileResult {
 
     /// Set [`TenantShard::pending_compute_notification`] from this flag
     pub(crate) pending_compute_notification: bool,
+    /// Snapshot of [`TenantShard::pending_compute_notification_epoch`] when the reconciler was spawned.
+    pub(crate) pending_compute_notification_epoch: u64,
 }
 
 impl ObservedState {
@@ -611,6 +617,7 @@ impl TenantShard {
             last_error: Arc::default(),
             consecutive_reconciles_count: 0,
             pending_compute_notification: false,
+            pending_compute_notification_epoch: 0,
             scheduling_policy: ShardSchedulingPolicy::default(),
             preferred_node: None,
         }
@@ -1595,10 +1602,29 @@ impl TenantShard {
         }
     }
 
+    pub(crate) fn mark_pending_compute_notification(&mut self) {
+        self.pending_compute_notification = true;
+        self.pending_compute_notification_epoch =
+            self.pending_compute_notification_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn apply_pending_compute_notification_result(
+        &mut self,
+        failed: bool,
+        snapshot_epoch: u64,
+    ) {
+        if failed {
+            self.mark_pending_compute_notification();
+        } else if self.pending_compute_notification_epoch == snapshot_epoch {
+            self.pending_compute_notification = false;
+        }
+    }
+
     async fn reconcile(
         sequence: Sequence,
         mut reconciler: Reconciler,
         must_notify: bool,
+        pending_compute_notification_epoch: u64,
     ) -> ReconcileResult {
         // Attempt to make observed state match intent state
         let result = reconciler.reconcile().await;
@@ -1644,6 +1670,7 @@ impl TenantShard {
             generation: reconciler.generation,
             observed_deltas: reconciler.observed_deltas(),
             pending_compute_notification: reconciler.compute_notify_failure,
+            pending_compute_notification_epoch,
         }
     }
 
@@ -1715,6 +1742,7 @@ impl TenantShard {
 
         tracing::info!(seq=%reconcile_seq, "Spawning Reconciler ({reason:?})");
         let must_notify = self.pending_compute_notification;
+        let pending_compute_notification_epoch = self.pending_compute_notification_epoch;
         let reconciler_span = tracing::info_span!(parent: None, "reconciler", seq=%reconcile_seq,
                                                         tenant_id=%reconciler.tenant_shard_id.tenant_id,
                                                         shard_id=%reconciler.tenant_shard_id.shard_slug());
@@ -1762,7 +1790,12 @@ impl TenantShard {
                     sequence: &sequence_label,
                 };
 
-                let reconcile_fut = Self::reconcile(reconcile_seq, reconciler, must_notify);
+                let reconcile_fut = Self::reconcile(
+                    reconcile_seq,
+                    reconciler,
+                    must_notify,
+                    pending_compute_notification_epoch,
+                );
                 let long_reconcile_fut = {
                     let label_group = label_group.clone();
                     async move {
@@ -1924,6 +1957,7 @@ impl TenantShard {
             last_error: Arc::default(),
             consecutive_reconciles_count: 0,
             pending_compute_notification: false,
+            pending_compute_notification_epoch: 0,
             delayed_reconcile: false,
             scheduling_policy: serde_json::from_str(&tsp.scheduling_policy).unwrap(),
             preferred_node: None,
@@ -3216,5 +3250,41 @@ pub(crate) mod tests {
         tenant_shard.intent.clear(&mut scheduler);
 
         Ok(())
+    }
+
+    #[test]
+    fn pending_compute_notification_epoch_prevents_stale_clear() {
+        let tenant_shard_id = TenantShardId::unsharded(TenantId::generate());
+        let mut shard = TenantShard::new(
+            tenant_shard_id,
+            ShardIdentity::unsharded(),
+            PlacementPolicy::Attached(0),
+            None,
+        );
+
+        // Snapshot epoch before an asynchronous notification failure occurs.
+        let stale_epoch = shard.pending_compute_notification_epoch;
+        assert!(!shard.pending_compute_notification);
+
+        // Asynchronous failure (e.g., split or startup notification) records a new obligation.
+        shard.mark_pending_compute_notification();
+        assert!(shard.pending_compute_notification);
+        let current_epoch = shard.pending_compute_notification_epoch;
+        assert_ne!(current_epoch, stale_epoch);
+
+        // Stale reconcile result with false must not clear the newer obligation.
+        shard.apply_pending_compute_notification_result(false, stale_epoch);
+        assert!(shard.pending_compute_notification);
+        assert_eq!(shard.pending_compute_notification_epoch, current_epoch);
+
+        // A reconcile result from the current epoch clears the obligation.
+        shard.apply_pending_compute_notification_result(false, current_epoch);
+        assert!(!shard.pending_compute_notification);
+
+        // A failed reconcile notification always marks pending and advances the epoch.
+        let before_fail_epoch = shard.pending_compute_notification_epoch;
+        shard.apply_pending_compute_notification_result(true, stale_epoch);
+        assert!(shard.pending_compute_notification);
+        assert_ne!(shard.pending_compute_notification_epoch, before_fail_epoch);
     }
 }

@@ -1481,7 +1481,11 @@ impl Service {
 
         // If the reconciler signals that it failed to notify compute, set this state on
         // the shard so that a future [`TenantShard::maybe_reconcile`] will try again.
-        tenant.pending_compute_notification = result.pending_compute_notification;
+        // Only clear the flag if no newer pending notification was recorded since spawn.
+        tenant.apply_pending_compute_notification_result(
+            result.pending_compute_notification,
+            result.pending_compute_notification_epoch,
+        );
 
         // Let the TenantShard know it is idle.
         tenant.reconcile_complete(result.sequence);
@@ -1604,7 +1608,7 @@ impl Service {
                                 tracing::warn!("Marking shard {tenant_shard_id} for notification retry, due to error {notify_error}");
                                 let mut locked = self.inner.write().unwrap();
                                 if let Some(shard) = locked.tenants.get_mut(&tenant_shard_id) {
-                                    shard.pending_compute_notification = true;
+                                    shard.mark_pending_compute_notification();
                                 }
 
                             }
@@ -6648,7 +6652,7 @@ impl Service {
             let mut locked = self.inner.write().unwrap();
             for failed in failed_notifications {
                 if let Some(shard) = locked.tenants.get_mut(&failed) {
-                    shard.pending_compute_notification = true;
+                    shard.mark_pending_compute_notification();
                 }
             }
         }
